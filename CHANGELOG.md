@@ -23,6 +23,7 @@
 - Fix `dtype` and `device` of default attributes in Bmad, Elegant, and Ocelot imports. (see #698) (@Hespe)
 - Use exact reference momenta for traveling-wave `Cavity` transverse transport and fringe focusing at low energies
 - Enable `Multipole` tracking and zero-length integrated kicks while preserving input beams and longitudinal positions
+- Fix batched coefficients and coordinate broadcasting in thin `Multipole` tracking
 
 
 ### 🐆 Other

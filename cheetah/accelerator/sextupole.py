@@ -5,13 +5,14 @@ import torch
 from matplotlib.patches import Rectangle
 
 from cheetah.accelerator.element import Element
-from cheetah.particles import Beam, Species
+from cheetah.particles import Beam, ParticleBeam, Species
 from cheetah.track_methods import (
     base_ttensor,
     combined_rotation_misalignment_matrix,
     drift_matrix,
 )
 from cheetah.utils import (
+    bmadx,
     cache_transfer_map,
     merge_element_names,
     squash_index_for_unavailable_dims,
@@ -29,6 +30,7 @@ class Sextupole(Element):
     :param tracking_method: Method to use for tracking through the element.
         Note: By default, the sextupole is created with linear tracking method so it
         will not have second order effects.
+    :param num_steps: Number of symmetric kick-drift steps for nonlinear particles.
     :param name: Unique identifier of the element.
     :param sanitize_name: Whether to sanitise the name to be a valid Python variable
         name. This is needed if you want to use the `segment.element_name` syntax to
@@ -42,7 +44,7 @@ class Sextupole(Element):
     :param dtype: Data type of the element's tensors.
     """
 
-    supported_tracking_methods = ["linear", "second_order"]
+    supported_tracking_methods = ["linear", "second_order", "drift_kick_drift"]
 
     def __init__(
         self,
@@ -50,12 +52,15 @@ class Sextupole(Element):
         k2: torch.Tensor | None = None,
         misalignment: torch.Tensor | None = None,
         tilt: torch.Tensor | None = None,
-        tracking_method: Literal["linear", "second_order"] = "second_order",
+        tracking_method: Literal[
+            "linear", "second_order", "drift_kick_drift"
+        ] = "second_order",
         name: str | None = None,
         sanitize_name: bool | None = None,
         metadata: dict | None = None,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
+        num_steps: int = 1,
     ) -> None:
         factory_kwargs = {"device": device, "dtype": dtype}
         super().__init__(
@@ -80,6 +85,13 @@ class Sextupole(Element):
         )
 
         self.tracking_method = tracking_method
+        if (
+            not isinstance(num_steps, int)
+            or isinstance(num_steps, bool)
+            or num_steps < 1
+        ):
+            raise ValueError("num_steps must be a positive integer")
+        self.num_steps = num_steps
 
     @cache_transfer_map
     def first_order_transfer_map(
@@ -116,10 +128,61 @@ class Sextupole(Element):
         return T
 
     def track(self, incoming: Beam) -> Beam:
+        if self.tracking_method == "drift_kick_drift":
+            if not isinstance(incoming, ParticleBeam):
+                raise TypeError("Nonlinear sextupole tracking requires a ParticleBeam")
+            return self._track_drift_kick_drift(incoming)
         return (
             self._track_second_order(incoming)
             if self.tracking_method == "second_order"
             else self._track_first_order(incoming)
+        )
+
+    def _track_drift_kick_drift(self, incoming: ParticleBeam) -> ParticleBeam:
+        """Apply symmetric sextupole kicks and exact free flight in Bmad coordinates."""
+        mass = incoming.species.mass_eV
+        z, pz, momentum = bmadx.cheetah_to_bmad_z_pz(
+            incoming.tau, incoming.p, incoming.energy, mass
+        )
+        x_offset, y_offset = self.misalignment.unbind(-1)
+        x, px, y, py = bmadx.offset_particle_set(
+            x_offset,
+            y_offset,
+            self.tilt,
+            incoming.x,
+            incoming.px,
+            incoming.y,
+            incoming.py,
+        )
+        step_length = self.length / self.num_steps
+        strength = (self.k2 * step_length / 2.0).unsqueeze(-1)
+
+        def kick(fraction):
+            """Use the standard k2 convention, including its factorial."""
+            nonlocal px, py
+            px = px - fraction * strength * (x.square() - y.square())
+            py = py + 2.0 * fraction * strength * x * y
+
+        kick(0.5)
+        for index in range(self.num_steps):
+            x, y, z = bmadx.track_a_drift(
+                step_length, x, px, y, py, z, pz, momentum, mass
+            )
+            kick(0.5 if index == self.num_steps - 1 else 1.0)
+        x, px, y, py = bmadx.offset_particle_unset(
+            x_offset, y_offset, self.tilt, x, px, y, py
+        )
+        tau, delta, energy = bmadx.bmad_to_cheetah_z_pz(z, pz, momentum, mass)
+        coordinates = torch.broadcast_tensors(x, px, y, py, tau, delta)
+        if not all(torch.isfinite(value).all() for value in coordinates):
+            raise ValueError("Particle is outside the nonlinear sextupole map domain")
+        return ParticleBeam(
+            particles=torch.stack((*coordinates, torch.ones_like(coordinates[0])), -1),
+            energy=energy,
+            particle_charges=incoming.particle_charges,
+            survival_probabilities=incoming.survival_probabilities,
+            s=incoming.s + self.length,
+            species=incoming.species,
         )
 
     @property
@@ -131,11 +194,16 @@ class Sextupole(Element):
         return (self.k2 != 0.0).any().item()
 
     def merge(self, other: "Sextupole") -> "Sextupole | None":
+        """Merge only compatible integrators, preserving nonlinear kick positions."""
         if not (
             self.tracking_method == other.tracking_method
             and self.k2.equal(other.k2)
             and self.misalignment.equal(other.misalignment)
             and self.tilt.equal(other.tilt)
+        ):
+            return None
+        if self.tracking_method == "drift_kick_drift" and not torch.equal(
+            self.length / self.num_steps, other.length / other.num_steps
         ):
             return None
 
@@ -145,6 +213,7 @@ class Sextupole(Element):
             misalignment=self.misalignment,
             tilt=self.tilt,
             tracking_method=self.tracking_method,
+            num_steps=self.num_steps + other.num_steps,
             name=merge_element_names(self.name, other.name),
             sanitize_name=False,
             metadata={**other.metadata, **self.metadata},
@@ -183,4 +252,10 @@ class Sextupole(Element):
 
     @property
     def defining_features(self) -> list[str]:
-        return super().defining_features + ["length", "k2", "misalignment", "tilt"]
+        return super().defining_features + [
+            "length",
+            "k2",
+            "misalignment",
+            "tilt",
+            "num_steps",
+        ]

@@ -38,7 +38,8 @@ class Dipole(Element):
         - "exit": Apply fringe fields at the exit end.
         - "both": Apply fringe fields at both ends.
     :param fringe_type: Type of fringe field for `"drift_kick_drift"` tracking.
-        Currently only supports `"linear_edge"`.
+        Supports `"linear_edge"` and `"full"` (nonlinear pole-face geometry and
+        canonical fringe transport for pure dipoles).
     :param tracking_method: Method to use for tracking through the element.
     :param name: Unique identifier of the element.
     :param sanitize_name: Whether to sanitise the name to be a valid Python variable
@@ -68,7 +69,7 @@ class Dipole(Element):
         fringe_integral: torch.Tensor | None = None,
         fringe_integral_exit: torch.Tensor | None = None,
         fringe_at: Literal["neither", "entrance", "exit", "both"] = "both",
-        fringe_type: Literal["linear_edge"] = "linear_edge",
+        fringe_type: Literal["linear_edge", "full"] = "linear_edge",
         tracking_method: Literal[
             "linear", "second_order", "drift_kick_drift"
         ] = "linear",
@@ -127,6 +128,8 @@ class Dipole(Element):
         )
 
         self.fringe_at = fringe_at
+        if fringe_type not in ("linear_edge", "full"):
+            raise ValueError(f"Unsupported dipole fringe_type: {fringe_type}")
         self.fringe_type = fringe_type
         self.tracking_method = tracking_method
 
@@ -215,11 +218,21 @@ class Dipole(Element):
         # Begin Bmad-X tracking
         x, px, y, py = bmadx.offset_particle_set(zero, zero, self.tilt, x, px, y, py)
 
+        if self.fringe_type == "full" and torch.any(self.k1 != 0.0):
+            raise ValueError("Full nonlinear dipole tracking requires k1 = 0")
         if self.fringe_at == "entrance" or self.fringe_at == "both":
-            px, py = self._bmadx_fringe_linear("entrance", x, px, y, py)
+            if self.fringe_type == "full":
+                x, px, y, py, z = self._bmadx_fringe_full(
+                    "entrance", x, px, y, py, z, pz
+                )
+            else:
+                px, py = self._bmadx_fringe_linear("entrance", x, px, y, py)
         x, px, y, py, z, pz = self._bmadx_body(x, px, y, py, z, pz, p0c, mc2)
         if self.fringe_at == "exit" or self.fringe_at == "both":
-            px, py = self._bmadx_fringe_linear("exit", x, px, y, py)
+            if self.fringe_type == "full":
+                x, px, y, py, z = self._bmadx_fringe_full("exit", x, px, y, py, z, pz)
+            else:
+                px, py = self._bmadx_fringe_linear("exit", x, px, y, py)
 
         x, px, y, py = bmadx.offset_particle_unset(zero, zero, self.tilt, x, px, y, py)
         # End of Bmad-X tracking
@@ -334,6 +347,110 @@ class Dipole(Element):
         )
 
         return x_f, px_f, y_f, py, z_f, pz
+
+    def _bmadx_fringe_full(self, location, x, px, y, py, z, pz):
+        """Compose pole-face wedges with the canonical dipole fringe generator."""
+        entrance = location == "entrance"
+        angle = (self._e1 if entrance else self._e2).unsqueeze(-1)
+        gap = (self.gap if entrance else self.gap_exit).unsqueeze(-1)
+        integral = (
+            self.fringe_integral if entrance else self.fringe_integral_exit
+        ).unsqueeze(-1)
+        curvature = (self.angle / self.length).unsqueeze(-1)
+        relative_p = 1.0 + pz
+
+        def wedge(rotation, field):
+            """Intersect the circular trajectory with the rotated pole-face plane."""
+            nonlocal x, px, y, z
+            longitudinal = (relative_p.square() - px.square() - py.square()).sqrt()
+            plane_squared = relative_p.square() - py.square()
+            cosine, sine = rotation.cos(), rotation.sin()
+            rotated_px = px * cosine + longitudinal * sine
+            rotated_ps = longitudinal * cosine - px * sine
+            outgoing_px = rotated_px - field * x * sine
+            outgoing_ps = (plane_squared - outgoing_px.square()).sqrt()
+            denominator = outgoing_ps + rotated_ps
+            arc_factor = (
+                x
+                * sine
+                * (rotated_ps + rotated_px * (rotated_px + outgoing_px) / denominator)
+                / plane_squared
+            )
+            arc_angle = (field * arc_factor).asin()
+            path = arc_factor / (arc_angle / torch.pi).sinc()
+            x = (
+                x * cosine
+                + (
+                    x * px * (2.0 * rotation).sin()
+                    + sine.square() * (2.0 * x * longitudinal - field * x.square())
+                )
+                / denominator
+            )
+            px = outgoing_px
+            y = y + py * path
+            z = z - relative_p * path
+
+        def fringe():
+            """Evaluate the fringe generating function and its momentum derivatives."""
+            nonlocal x, y, py, z
+            field = curvature if entrance else -curvature
+            longitudinal = (relative_p.square() - px.square() - py.square()).sqrt()
+            slope_x, slope_y = px / longitudinal, py / longitudinal
+            vertical_factor = 1.0 + slope_y.square()
+            fringe_strength = field * integral * gap
+            geometric_factor = 1.0 + slope_x.square() * (2.0 + slope_y.square())
+            phase = (
+                slope_x / vertical_factor
+            ).atan() - fringe_strength * geometric_factor * longitudinal
+            scale = field / phase.cos().square()
+            derivative_x = vertical_factor / (
+                vertical_factor.square() + slope_x.square()
+            ) - 2.0 * fringe_strength * longitudinal * slope_x * (
+                2.0 + slope_y.square()
+            )
+            derivative_y = (
+                -2.0 * slope_x * slope_y / (vertical_factor.square() + slope_x.square())
+                - 2.0 * fringe_strength * longitudinal * slope_x.square() * slope_y
+            )
+            derivative_s = -fringe_strength * geometric_factor
+            horizontal_shift = scale * (
+                (
+                    derivative_x * (1.0 + slope_x.square())
+                    + derivative_y * slope_x * slope_y
+                )
+                / longitudinal
+                - derivative_s * slope_x
+            )
+            vertical_shift = scale * (
+                (derivative_x * slope_x * slope_y + derivative_y * vertical_factor)
+                / longitudinal
+                - derivative_s * slope_y
+            )
+            time_shift = (
+                scale
+                * relative_p
+                * (
+                    derivative_s / longitudinal
+                    - (derivative_x * slope_x + derivative_y * slope_y)
+                    / longitudinal.square()
+                )
+            )
+            y = 2.0 * y / (1.0 + (1.0 - 2.0 * vertical_shift * y).sqrt())
+            x = x + horizontal_shift * y.square() / 2.0
+            py = py - field * phase.tan() * y
+            z = z + time_shift * y.square() / 2.0
+
+        if entrance:
+            wedge(angle, torch.zeros_like(curvature))
+            fringe()
+            wedge(-angle, curvature)
+        else:
+            wedge(-angle, curvature)
+            fringe()
+            wedge(angle, torch.zeros_like(curvature))
+        if not all(torch.isfinite(value).all() for value in (x, px, y, py, z)):
+            raise ValueError("Particle is outside the full dipole fringe map domain")
+        return x, px, y, py, z
 
     def _bmadx_fringe_linear(
         self,

@@ -17,7 +17,8 @@ The primary tracking methods supported by Cheetah elements are:
 
 3. **`"drift_kick_drift"`**
    - Propagates particles through symplectic drift-kick-drift steps.
-   - Supported by: `Drift`, `Dipole`, `Quadrupole`, `TransverseDeflectingCavity`.
+   - Supported by: `Drift`, `Dipole`, `Quadrupole`, `TransverseDeflectingCavity`, and traveling-wave `Cavity`.
+   - Requires `ParticleBeam`; it is not a nonlinear `ParameterBeam` closure.
 
 4. **Custom / Element-Specific Methods**
    - Some elements (such as diagnostics or custom physical models) use custom tracking routines that do not fall into the three categories above.
@@ -63,3 +64,34 @@ To switch the tracking order for an entire `Segment`, iterate over its elements 
 # Configure the entire segment to track using second-order maps where possible
 segment.set_attrs_on_every_element(tracking_method="second_order")
 ```
+
+### Traveling-Wave RF and Full Dipole Fringes
+
+For longitudinal phase slip, RF curvature, and transverse RF fringe effects, use
+`Cavity(cavity_type="traveling_wave", tracking_method="drift_kick_drift")`.
+This opt-in method integrates exact free flight with symmetric RF energy kicks.
+It includes both RF lenses and their associated transverse-dependent energy
+kicks. `active_length` still places equal inactive drifts at the ends, now with
+nonlinear time of flight. The reference and particle energies are evolved
+together using the particle species' charge and rest mass.
+
+`num_steps` controls RF integration resolution (default 256); refine it until
+the quantities of interest converge. The FACET-II development model retains
+Bmad's evaluated `N_RF_STEPS` (5000 for its powered cavities). High resolution
+increases tracking time and autograd memory use. The nonlinear mode's
+`first_order_transfer_map` differentiates the same particle integrator at the
+reference trajectory; it is not the legacy cavity matrix.
+
+For a pure dipole, select
+`Dipole(tracking_method="drift_kick_drift", fringe_type="full")` to include exact
+pole-face geometry and canonical nonlinear fringe transport, including path
+length. Entrance and exit angles, gaps, and fringe integrals are independent.
+Combined-function bends (`k1 != 0`) are not supported by this full-fringe mode.
+The existing `"linear_edge"` option and legacy `"cavity"` tracking remain the
+defaults and retain their previous behavior.
+
+These methods are vectorised, differentiable, and serialisable. They do not
+include CSR, wakes, or other collective effects. The physical reference is
+Bmad's standard [RF integration](https://github.com/bmad-sim/bmad-ecosystem/blob/main/bmad/low_level/track_a_lcavity.f90)
+and [dipole fringe model](https://github.com/bmad-sim/bmad-ecosystem/blob/main/bmad/modules/fringe_mod.f90);
+the implementation uses native PyTorch transport, not externally supplied maps.

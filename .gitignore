@@ -18,5 +18,10 @@ distributions
 docs/_build
 
 dev*
+!/dev/
+/dev/*
+!/dev/facet2/
 *.glb
 !docs/_static/*.glb
+
+dev/

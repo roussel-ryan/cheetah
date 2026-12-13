@@ -53,7 +53,13 @@ class Cavity(Element):
         and no greater than `length`. The remaining length is split into equal entrance
         and exit drifts. If `None`, the full `length` is active, preserving the existing
         model.
+    :param tracking_method: ``"cavity"`` preserves the legacy transport.
+        ``"drift_kick_drift"`` uses symplectic traveling-wave particle tracking,
+        including phase slip, exact time of flight, and RF fringe kicks.
+    :param num_steps: Number of active-body integration steps for particle tracking.
     """
+
+    supported_tracking_methods = ["cavity", "drift_kick_drift"]
 
     def __init__(
         self,
@@ -68,6 +74,8 @@ class Cavity(Element):
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
         active_length: torch.Tensor | None = None,
+        tracking_method: Literal["cavity", "drift_kick_drift"] = "cavity",
+        num_steps: int = 256,
     ) -> None:
         factory_kwargs = {"device": device, "dtype": dtype}
         super().__init__(
@@ -94,6 +102,14 @@ class Cavity(Element):
         )
 
         self.cavity_type = cavity_type
+        self.tracking_method = tracking_method
+        if (
+            not isinstance(num_steps, int)
+            or isinstance(num_steps, bool)
+            or num_steps < 1
+        ):
+            raise ValueError("num_steps must be a positive integer")
+        self.num_steps = num_steps
 
     @property
     def is_active(self) -> bool:
@@ -101,12 +117,26 @@ class Cavity(Element):
 
     @property
     def is_skippable(self) -> bool:
-        return not self.is_active
+        return self.tracking_method == "cavity" and not self.is_active
 
     @cache_transfer_map
     def first_order_transfer_map(
         self, energy: torch.Tensor, species: Species
     ) -> torch.Tensor:
+        if self.tracking_method == "drift_kick_drift":
+
+            def track_coordinates(coordinates):
+                """Linearise the same integrator used for nonlinear particles."""
+                particles = torch.cat((coordinates, coordinates.new_ones(1)))[None]
+                beam = ParticleBeam(particles=particles, energy=energy, species=species)
+                return self._track_drift_kick_drift(beam).particles[..., 0, :6]
+
+            coordinates = energy.new_zeros(6)
+            jacobian = torch.func.jacrev(track_coordinates)(coordinates)
+            matrix = jacobian.new_zeros((*jacobian.shape[:-2], 7, 7))
+            matrix[..., :6, :6] = jacobian
+            matrix[..., 6, 6] = 1.0
+            return matrix
         matrix = self._cavity_rmatrix(energy, species)
         if self.active_length is None:
             return matrix
@@ -123,6 +153,10 @@ class Cavity(Element):
 
     def track(self, incoming: Beam) -> Beam:
         """Track through the active RF region and any symmetric inactive end drifts."""
+        if self.tracking_method == "drift_kick_drift":
+            if not isinstance(incoming, ParticleBeam):
+                raise TypeError("Nonlinear cavity tracking requires a ParticleBeam")
+            return self._track_drift_kick_drift(incoming)
         if self.active_length is None:
             return self._track_active(
                 incoming,
@@ -133,6 +167,127 @@ class Cavity(Element):
         drift = Drift(length=(self.length - self.active_length) / 2.0)
         outgoing = self._track_active(drift.track(incoming), self.active_length, matrix)
         return drift.track(outgoing)
+
+    def _track_drift_kick_drift(self, incoming: ParticleBeam) -> ParticleBeam:
+        """Integrate the traveling-wave Hamiltonian in energy/time coordinates."""
+        if self.cavity_type != "traveling_wave":
+            raise ValueError("Nonlinear cavity tracking requires traveling_wave")
+        active = self.length if self.active_length is None else self.active_length
+        if not torch.all(
+            torch.isfinite(self.length)
+            & torch.isfinite(active)
+            & (active > 0.0)
+            & (active <= self.length)
+        ):
+            raise ValueError("active_length must satisfy 0 < active_length <= length")
+        mass = incoming.species.mass_eV
+        energy = incoming.energy.unsqueeze(-1)
+        if not torch.all(energy > mass):
+            raise ValueError("Cavity entrance energy must exceed the rest energy")
+        momentum = (energy.square() - mass.square()).sqrt()
+        x, y, tau = incoming.x, incoming.y, incoming.tau
+        px, py = incoming.px * momentum, incoming.py * momentum
+        deviation = incoming.p * momentum
+        voltage = (-self.voltage * incoming.species.num_elementary_charges).unsqueeze(
+            -1
+        )
+        phase = self.phase.deg2rad().unsqueeze(-1)
+        wave_number = (
+            2.0 * torch.pi * self.frequency / constants.speed_of_light
+        ).unsqueeze(-1)
+        gradient = voltage / active.unsqueeze(-1)
+        end_length = ((self.length - active) / 2.0).unsqueeze(-1)
+        step_length = (active / self.num_steps).unsqueeze(-1)
+        step_voltage = voltage / self.num_steps
+
+        def drift(distance):
+            """Advance exact free flight, avoiding subtraction of nearly equal times."""
+            nonlocal x, y, tau
+            particle_energy = energy + deviation
+            longitudinal_squared = (
+                particle_energy.square() - mass.square() - px.square() - py.square()
+            )
+            if not torch.all((particle_energy > mass) & (longitudinal_squared > 0.0)):
+                raise ValueError(
+                    "Cavity particle has nonpositive longitudinal momentum"
+                )
+            longitudinal = longitudinal_squared.sqrt()
+            reference_momentum = (energy.square() - mass.square()).sqrt()
+            difference = (
+                -mass.square() * deviation * (2.0 * energy + deviation)
+                + energy.square() * (px.square() + py.square())
+            ) / (
+                (particle_energy * reference_momentum + energy * longitudinal)
+                * longitudinal
+                * reference_momentum
+            )
+            x = x + distance * px / longitudinal
+            y = y + distance * py / longitudinal
+            tau = tau + distance * difference
+
+        def fringe(sign):
+            """Apply the canonical RF lens and its associated transverse energy kick."""
+            nonlocal px, py, deviation
+            particle_phase = phase - wave_number * tau
+            lens = sign * gradient * particle_phase.cos() / 2.0
+            px = px - lens * x
+            py = py - lens * y
+            deviation = deviation + (
+                sign
+                * gradient
+                * wave_number
+                * particle_phase.sin()
+                * (x.square() + y.square())
+                / 4.0
+            )
+
+        def kick(fraction):
+            """Advance reference energy and particle energy deviation together."""
+            nonlocal energy, deviation
+            half_slip = wave_number * tau / 2.0
+            deviation = deviation + (
+                2.0
+                * fraction
+                * step_voltage
+                * (phase - half_slip).sin()
+                * half_slip.sin()
+            )
+            energy = energy + fraction * step_voltage * phase.cos()
+            if not torch.all(energy > mass):
+                raise ValueError("Cavity exit energy must exceed the rest energy")
+
+        drift(end_length)
+        fringe(1.0)
+        kick(0.5)
+        for index in range(self.num_steps):
+            drift(step_length)
+            kick(0.5 if index == self.num_steps - 1 else 1.0)
+        # Use the exact reference endpoint instead of accumulating rounding error
+        outgoing_energy = incoming.energy - (
+            self.voltage
+            * self.phase.deg2rad().cos()
+            * incoming.species.num_elementary_charges
+        )
+        energy = outgoing_energy.unsqueeze(-1)
+        fringe(-1.0)
+        drift(end_length)
+        outgoing_momentum = (energy.square() - mass.square()).sqrt()
+        coordinates = torch.broadcast_tensors(
+            x,
+            px / outgoing_momentum,
+            y,
+            py / outgoing_momentum,
+            tau,
+            deviation / outgoing_momentum,
+        )
+        return ParticleBeam(
+            particles=torch.stack((*coordinates, torch.ones_like(coordinates[0])), -1),
+            energy=outgoing_energy,
+            particle_charges=incoming.particle_charges,
+            survival_probabilities=incoming.survival_probabilities,
+            s=incoming.s + self.length,
+            species=incoming.species,
+        )
 
     def _track_active(
         self, incoming: Beam, length: torch.Tensor, tm: torch.Tensor
@@ -435,4 +590,5 @@ class Cavity(Element):
             "frequency",
             "cavity_type",
             "active_length",
+            "num_steps",
         ]

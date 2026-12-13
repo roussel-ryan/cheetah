@@ -9,8 +9,11 @@
 ### 🚀 Features
 
 - Add support for vectorisation of `Screen` images when using `method="histogram"` by replacing PyTorch's `histogramdd` with Cheetah-native implementation (see #680) (@jp-ga, @jank324)
+- Add opt-in nonlinear traveling-wave `Cavity` integration and full pure-dipole fringe tracking with differentiable native particle transport
 
 ### 🐛 Bug fixes
+
+- Keep LatticeJSON tracking-method strings distinct from element references when their names coincide
 
 ### 🐆 Other
 

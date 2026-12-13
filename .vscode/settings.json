@@ -1,6 +1,12 @@
 {
-  "spellright.language": ["en_GB"],
-  "spellright.documentTypes": ["markdown", "latex", "plaintext"],
+  "spellright.language": [
+    "en_GB"
+  ],
+  "spellright.documentTypes": [
+    "markdown",
+    "latex",
+    "plaintext"
+  ],
   "python.linting.flake8Enabled": true,
   "python.linting.enabled": true,
   "[python]": {
@@ -11,5 +17,12 @@
   "python.testing.unittestEnabled": false,
   "python.testing.pytestEnabled": true,
   "python-envs.defaultEnvManager": "ms-python.python:conda",
-  "python-envs.defaultPackageManager": "ms-python.python:conda"
+  "python-envs.defaultPackageManager": "ms-python.python:conda",
+  "python-envs.pythonProjects": [
+    {
+      "path": ".",
+      "envManager": "ms-python.python:conda",
+      "packageManager": "ms-python.python:conda"
+    }
+  ]
 }

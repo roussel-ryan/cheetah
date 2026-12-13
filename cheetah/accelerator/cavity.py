@@ -168,7 +168,42 @@ class Cavity(Element):
         outgoing = self._track_active(drift.track(incoming), self.active_length, matrix)
         return drift.track(outgoing)
 
-    def _track_drift_kick_drift(self, incoming: ParticleBeam) -> ParticleBeam:
+    def rf_fraction(self, fraction: float) -> torch.Tensor:
+        """Return the reference voltage fraction before a fractional slice endpoint."""
+        if not 0.0 <= fraction <= 1.0:
+            raise ValueError("RF slice fraction must be between zero and one")
+        active = self.length if self.active_length is None else self.active_length
+        if fraction == 1.0:
+            return active.new_ones(())
+        coordinate = (self.length * fraction - (self.length - active) / 2) / active
+        return ((coordinate * self.num_steps).ceil() - 0.5).clamp(
+            0.0, float(self.num_steps)
+        ) / self.num_steps
+
+    def track_slice(
+        self,
+        incoming: ParticleBeam,
+        start: float,
+        end: float,
+        entrance_energy: torch.Tensor,
+    ) -> ParticleBeam:
+        """Track a fractional interval on the original RF grid, without new fringes."""
+        if self.tracking_method != "drift_kick_drift":
+            raise ValueError("RF slicing requires drift_kick_drift tracking")
+        if not 0.0 <= start < end <= 1.0:
+            raise ValueError("RF slicing requires 0 <= start < end <= 1")
+        return self._track_drift_kick_drift(
+            incoming, start=start, end=end, entrance_energy=entrance_energy
+        )
+
+    def _track_drift_kick_drift(
+        self,
+        incoming: ParticleBeam,
+        *,
+        start: float = 0.0,
+        end: float = 1.0,
+        entrance_energy: torch.Tensor | None = None,
+    ) -> ParticleBeam:
         """Integrate the traveling-wave Hamiltonian in energy/time coordinates."""
         if self.cavity_type != "traveling_wave":
             raise ValueError("Nonlinear cavity tracking requires traveling_wave")
@@ -256,21 +291,49 @@ class Cavity(Element):
             if not torch.all(energy > mass):
                 raise ValueError("Cavity exit energy must exceed the rest energy")
 
-        drift(end_length)
-        fringe(1.0)
-        kick(0.5)
-        for index in range(self.num_steps):
-            drift(step_length)
-            kick(0.5 if index == self.num_steps - 1 else 1.0)
+        if entrance_energy is None:
+            drift(end_length)
+            fringe(1.0)
+            kick(0.5)
+            for index in range(self.num_steps):
+                drift(step_length)
+                kick(0.5 if index == self.num_steps - 1 else 1.0)
+        else:
+            left = (self.length * start).unsqueeze(-1)
+            right = (self.length * end).unsqueeze(-1)
+            cursor = left
+            first = max(
+                0, int(((left - end_length) / step_length).floor().min().item())
+            )
+            last = min(
+                self.num_steps,
+                int(((right - end_length) / step_length).ceil().max().item()),
+            )
+            for index in range(first, last + 1):
+                position = end_length + index * step_length
+                stop = position.maximum(left).minimum(right)
+                drift(stop - cursor)
+                cursor = stop
+                apply = (position >= left) & ((position < right) | (end == 1.0))
+                if index == 0:
+                    fringe(apply.to(energy))
+                kick(apply * (0.5 if index in (0, self.num_steps) else 1.0))
+                if index == self.num_steps:
+                    fringe(-apply.to(energy))
+            drift(right - cursor)
         # Use the exact reference endpoint instead of accumulating rounding error
-        outgoing_energy = incoming.energy - (
+        outgoing_energy = (
+            incoming.energy if entrance_energy is None else entrance_energy
+        ) - (
             self.voltage
             * self.phase.deg2rad().cos()
             * incoming.species.num_elementary_charges
+            * (1.0 if entrance_energy is None else self.rf_fraction(end))
         )
         energy = outgoing_energy.unsqueeze(-1)
-        fringe(-1.0)
-        drift(end_length)
+        if entrance_energy is None:
+            fringe(-1.0)
+            drift(end_length)
         outgoing_momentum = (energy.square() - mass.square()).sqrt()
         coordinates = torch.broadcast_tensors(
             x,
@@ -285,7 +348,7 @@ class Cavity(Element):
             energy=outgoing_energy,
             particle_charges=incoming.particle_charges,
             survival_probabilities=incoming.survival_probabilities,
-            s=incoming.s + self.length,
+            s=incoming.s + self.length * (end - start),
             species=incoming.species,
         )
 

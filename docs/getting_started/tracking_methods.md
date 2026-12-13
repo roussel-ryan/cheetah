@@ -95,3 +95,29 @@ include CSR, wakes, or other collective effects. The physical reference is
 Bmad's standard [RF integration](https://github.com/bmad-sim/bmad-ecosystem/blob/main/bmad/low_level/track_a_lcavity.f90)
 and [dipole fringe model](https://github.com/bmad-sim/bmad-ecosystem/blob/main/bmad/modules/fringe_mod.f90);
 the implementation uses native PyTorch transport, not externally supplied maps.
+
+### History-Dependent 1D CSR
+
+Use the opt-in `Segment.track_with_csr` path for coherent synchrotron radiation:
+
+```python
+# Supported finite magnets and RF cavities use drift_kick_drift.
+outgoing = segment.track_with_csr(particle_beam, num_bins=128, num_steps=40)
+
+# The generator retains the same upstream history while yielding element exits.
+for beam_at_exit in segment.beam_along_segment_with_csr(
+    particle_beam, num_bins=128, num_steps=40
+):
+    pass
+```
+
+This is **unshielded, history-dependent 1D CSR**, not a steady-state-only bend
+kick and not Bmad's 3D solver. It follows the retarded-potential treatment of
+[Sagan et al. (2009)](https://doi.org/10.1103/PhysRevSTAB.12.040703) and Bmad's
+`csr_method = 1_dim` numerical conventions. Entrance transients, radiation from
+earlier bends, and exit transients in subsequent straight elements are included.
+The reference path uses centred chord splines of the horizontal projection of
+the 3D reference trajectory, and an infinite straight upstream extension.
+This projection is still a 1D CSR model, including for tilted bends.
+Track the whole region in one call: restarting at a
+downstream element discards its upstream radiation history.

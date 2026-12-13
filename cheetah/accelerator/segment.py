@@ -14,7 +14,7 @@ from cheetah.accelerator.drift import Drift
 from cheetah.accelerator.element import Element
 from cheetah.accelerator.marker import Marker
 from cheetah.converters import bmad, elegant, nxtables
-from cheetah.particles import Beam, Species
+from cheetah.particles import Beam, ParticleBeam, Species
 from cheetah.utils import (
     UniqueNameGenerator,
     merge_element_names,
@@ -600,6 +600,45 @@ class Segment(Element):
             name=self.name,
             metadata=deepcopy(self.metadata),
             sanitize_name=False,
+        )
+
+    def track_with_csr(
+        self,
+        incoming: ParticleBeam,
+        num_bins: int = 64,
+        num_steps: int = 20,
+        split_points: list[list[float]] | None = None,
+    ) -> ParticleBeam:
+        """Track with differentiable, vectorised, history-dependent 1D CSR.
+
+        This opt-in path includes downstream transients on the horizontal
+        projection of an aligned reference trajectory. It supports nonlinear
+        dipoles, drifts, quadrupoles, sextupoles and traveling-wave RF cavities.
+        ``split_points`` optionally preserves source-piece boundaries inside
+        each flattened element; ``num_steps`` applies to each finite piece.
+        Physical fringes and the original RF grid are retained. Finite Taylor
+        transfer maps transport normally without internal CSR kicks.
+        Track the entire CSR region in one call to retain upstream history.
+        Ordinary ``track`` and saved lattice settings remain unchanged.
+        """
+        for incoming in self.beam_along_segment_with_csr(
+            incoming, num_bins, num_steps, split_points
+        ):
+            pass
+        return incoming
+
+    def beam_along_segment_with_csr(
+        self,
+        incoming: ParticleBeam,
+        num_bins: int = 64,
+        num_steps: int = 20,
+        split_points: list[list[float]] | None = None,
+    ) -> Iterator[ParticleBeam]:
+        """Yield input and flattened element exits while retaining the CSR history."""
+        from cheetah.utils.csr import track_csr
+
+        yield from track_csr(
+            self.flattened().elements, incoming, num_bins, num_steps, split_points
         )
 
     def split(self, resolution: torch.Tensor) -> list[Element]:

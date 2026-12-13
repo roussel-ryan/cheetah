@@ -11,6 +11,8 @@
 - Add support for vectorisation of `Screen` images when using `method="histogram"` by replacing PyTorch's `histogramdd` with Cheetah-native implementation (see #680) (@jp-ga, @jank324)
 - Add opt-in nonlinear traveling-wave `Cavity` integration and full pure-dipole fringe tracking with differentiable native particle transport
 - Add opt-in source-resolved nonlinear `Sextupole` particle tracking
+- Add differentiable and vectorised history-dependent 1D CSR through `Segment.track_with_csr`, including CIC charge deposition and downstream transients.
+- Extend CSR tracking to source-resolved RF slices and projected tilted-bend geometry while retaining the original RF grid and physical fringes
 
 ### 🐛 Bug fixes
 

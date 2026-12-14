@@ -231,7 +231,32 @@ def convert_element(
             )
             return cheetah.Solenoid(
                 length=torch.tensor(bmad_parsed["l"], **factory_kwargs),
-                k=torch.tensor(bmad_parsed["ks"], **factory_kwargs),
+                k=torch.tensor(bmad_parsed.get("ks", 0.0) / 2.0, **factory_kwargs),
+                name=name,
+                sanitize_name=sanitize_name,
+                metadata=metadata,
+                **factory_kwargs,
+            )
+        elif bmad_parsed["element_type"] == "multipole":
+            supported = shared_properties + ["l", "k1l", "t1", "aperture"]
+            unsupported = set(bmad_parsed) - set(supported)
+            if unsupported or bmad_parsed.get("l", 0.0) != 0.0:
+                raise ValueError(
+                    f"Only thin k1l/t1 Bmad multipoles are supported: {name}; "
+                    f"unsupported properties: {sorted(unsupported)}"
+                )
+            fortran_namelist.validate_understood_properties(
+                shared_properties + ["l", "k1l", "t1"], bmad_parsed
+            )
+            tilt = bmad_parsed.get("t1", 0.0)
+            if tilt is True:
+                tilt = torch.pi / 4.0
+            return cheetah.Multipole(
+                length=torch.tensor(0.0, **factory_kwargs),
+                polynom_b=torch.tensor(
+                    [0.0, bmad_parsed.get("k1l", 0.0)], **factory_kwargs
+                ),
+                tilt=torch.tensor(tilt, **factory_kwargs),
                 name=name,
                 sanitize_name=sanitize_name,
                 metadata=metadata,

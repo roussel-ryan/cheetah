@@ -1,12 +1,15 @@
+from typing import Literal
+
 import matplotlib.pyplot as plt
 import torch
 from matplotlib.patches import Rectangle
 
 from cheetah.accelerator.element import Element
-from cheetah.particles import Species
+from cheetah.particles import Beam, ParticleBeam, Species
 from cheetah.track_methods import misalignment_matrix
 from cheetah.utils import (
     UniqueNameGenerator,
+    bmadx,
     cache_transfer_map,
     compute_relativistic_factors,
     merge_element_names,
@@ -37,9 +40,11 @@ class Solenoid(Element):
         the lattice. See :doc:`/getting_started/control_systems` for more information.
     :param device: Device on which to create the element's tensors.
     :param dtype: Data type of the element's tensors.
+    :param tracking_method: `"linear"` or `"drift_kick_drift"`; the latter uses
+        exact hard-edge particle transport, including chromaticity and time of flight.
     """
 
-    supported_tracking_methods = ["linear"]
+    supported_tracking_methods = ["linear", "drift_kick_drift"]
 
     def __init__(
         self,
@@ -51,6 +56,7 @@ class Solenoid(Element):
         metadata: dict | None = None,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
+        tracking_method: Literal["linear", "drift_kick_drift"] = "linear",
     ) -> None:
         factory_kwargs = {"device": device, "dtype": dtype}
         super().__init__(
@@ -58,6 +64,7 @@ class Solenoid(Element):
         )
 
         self.length = length
+        self.tracking_method = tracking_method
 
         self.register_buffer_or_parameter(
             "k", k if k is not None else torch.tensor(0.0, **factory_kwargs)
@@ -115,13 +122,79 @@ class Solenoid(Element):
 
         return R
 
+    def track(self, incoming: Beam) -> Beam:
+        """Track with the linear map or exact hard-edge solenoid transport."""
+        if self.tracking_method == "linear":
+            return super()._track_first_order(incoming)
+        if self.tracking_method != "drift_kick_drift":
+            raise ValueError(
+                f"Invalid solenoid tracking method: {self.tracking_method}"
+            )
+        if not isinstance(incoming, ParticleBeam):
+            raise TypeError("Nonlinear solenoid tracking requires a ParticleBeam")
+
+        x = incoming.x - self.misalignment[..., 0, None]
+        y = incoming.y - self.misalignment[..., 1, None]
+        px, py = incoming.px, incoming.py
+        k = self.k.unsqueeze(-1)
+        z, pz, p0c = bmadx.cheetah_to_bmad_z_pz(
+            incoming.tau, incoming.p, incoming.energy, incoming.species.mass_eV
+        )
+        mechanical_px, mechanical_py = px + k * y, py - k * x
+        longitudinal_squared = (
+            (1.0 + pz).square() - mechanical_px.square() - mechanical_py.square()
+        )
+        if not torch.all(longitudinal_squared > 0.0):
+            raise ValueError("Nonpositive longitudinal momentum in solenoid")
+        length_over_ps = self.length.unsqueeze(-1) / longitudinal_squared.sqrt()
+        angle = k * length_over_ps
+        cosine, sine = angle.cos(), angle.sin()
+        sine_over_k = (angle / torch.pi).sinc() * length_over_ps
+        u, v = cosine * x + sine_over_k * px, cosine * y + sine_over_k * py
+        pu, pv = -k * sine * x + cosine * px, -k * sine * y + cosine * py
+        x, y = cosine * u + sine * v, -sine * u + cosine * v
+        px, py = cosine * pu + sine * pv, -sine * pu + cosine * pv
+
+        # Mechanical transverse momentum sets the helical path length
+        _, _, z = bmadx.track_a_drift(
+            self.length,
+            incoming.x,
+            mechanical_px,
+            incoming.y,
+            mechanical_py,
+            z,
+            pz,
+            p0c,
+            incoming.species.mass_eV,
+        )
+        tau, _, _ = bmadx.bmad_to_cheetah_z_pz(z, pz, p0c, incoming.species.mass_eV)
+        return ParticleBeam(
+            particles=torch.stack(
+                torch.broadcast_tensors(
+                    x + self.misalignment[..., 0, None],
+                    px,
+                    y + self.misalignment[..., 1, None],
+                    py,
+                    tau,
+                    incoming.p,
+                    incoming.particles[..., 6],
+                ),
+                dim=-1,
+            ),
+            energy=incoming.energy,
+            particle_charges=incoming.particle_charges,
+            survival_probabilities=incoming.survival_probabilities,
+            s=incoming.s + self.length,
+            species=incoming.species,
+        )
+
     @property
     def is_active(self) -> bool:
         return (self.k != 0).any().item()
 
     @property
     def is_skippable(self) -> bool:
-        return True
+        return self.tracking_method == "linear"
 
     def split(self, resolution: torch.Tensor) -> list[Element]:
         num_splits = (self.length.abs().max() / resolution).ceil().int()
@@ -132,6 +205,7 @@ class Solenoid(Element):
                 length=split_length,
                 k=self.k,
                 misalignment=self.misalignment,
+                tracking_method=self.tracking_method,
                 name=f"{self.name}_split_{i}",
                 sanitize_name=False,
                 metadata=self.metadata,
@@ -141,7 +215,10 @@ class Solenoid(Element):
         ]
 
     def merge(self, other: "Solenoid") -> "Solenoid | None":
-        if not self.misalignment.equal(other.misalignment):
+        if (
+            not self.misalignment.equal(other.misalignment)
+            or self.tracking_method != other.tracking_method
+        ):
             return None
 
         return self.__class__(
@@ -149,6 +226,7 @@ class Solenoid(Element):
             k=(self.k * self.length + other.k * other.length)
             / (self.length + other.length),
             misalignment=self.misalignment,
+            tracking_method=self.tracking_method,
             name=merge_element_names(self.name, other.name),
             sanitize_name=False,
             metadata={**other.metadata, **self.metadata},
@@ -174,4 +252,9 @@ class Solenoid(Element):
 
     @property
     def defining_features(self) -> list[str]:
-        return super().defining_features + ["length", "k", "misalignment"]
+        return super().defining_features + [
+            "length",
+            "k",
+            "misalignment",
+            "tracking_method",
+        ]

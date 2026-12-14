@@ -562,9 +562,11 @@ def track_csr(
     from cheetah.accelerator.drift import Drift
     from cheetah.accelerator.horizontal_corrector import HorizontalCorrector
     from cheetah.accelerator.marker import Marker
+    from cheetah.accelerator.multipole import Multipole
     from cheetah.accelerator.quadrupole import Quadrupole
     from cheetah.accelerator.screen import Screen
     from cheetah.accelerator.sextupole import Sextupole
+    from cheetah.accelerator.solenoid import Solenoid
     from cheetah.accelerator.vertical_corrector import VerticalCorrector
     from cheetah.particles import ParticleBeam
 
@@ -611,9 +613,16 @@ def track_csr(
                 isinstance(element, (HorizontalCorrector, VerticalCorrector))
                 and (element.angle == 0.0).all()
             )
+            centered_multipole = (
+                isinstance(element, Multipole)
+                and (element.polynom_a[..., 0] == 0.0).all()
+                and (element.polynom_b[..., 0] == 0.0).all()
+                and (element.misalignment == 0.0).all()
+            )
             if (
                 not isinstance(element, (Aperture, BPM, Drift, Marker, Screen))
                 and not inactive_corrector
+                and not centered_multipole
             ):
                 raise ValueError(
                     f"CSR does not support zero-length {type(element).__name__}"
@@ -622,7 +631,8 @@ def track_csr(
         if not (element.length > 0.0).all():
             raise ValueError("CSR cannot mix zero and positive lengths in one batch")
         if not isinstance(
-            element, (Dipole, Drift, Quadrupole, Sextupole, Cavity, CustomTransferMap)
+            element,
+            (Dipole, Drift, Quadrupole, Sextupole, Solenoid, Cavity, CustomTransferMap),
         ):
             raise ValueError(f"CSR slicing does not support {type(element).__name__}")
         if isinstance(element, CustomTransferMap):

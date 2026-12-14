@@ -10,6 +10,34 @@ from cheetah.utils import (
 )
 
 
+def test_nonzero_solenoid_and_trim_import(tmp_path):
+    """Preserve Bmad solenoid normalization and normal/skew integrated trims."""
+    lattice = tmp_path / "injector.bmad"
+    lattice.write_text(
+        "s: solenoid, l = 0.2, ks = 3.0\n"
+        "cq: multipole, k1l = 0.3\n"
+        "sq: multipole, k1l = -0.2, t1\n"
+        "line1: line = (s, cq, sq)\nuse, line1\n"
+    )
+    segment = cheetah.Segment.from_bmad(str(lattice), dtype=torch.float64)
+    assert isinstance(segment.s, cheetah.Solenoid)
+    assert segment.s.k.item() == pytest.approx(1.5)
+    assert isinstance(segment.cq, cheetah.Multipole)
+    assert isinstance(segment.sq, cheetah.Multipole)
+    assert segment.cq.polynom_b[1].item() == pytest.approx(0.3)
+    assert segment.sq.tilt.item() == pytest.approx(torch.pi / 4)
+    particles = torch.tensor([[1e-3, 0.0, 2e-3, 0.0, 0.0, 0.0, 1.0]])
+    beam = cheetah.ParticleBeam(
+        particles=particles.double(), energy=torch.tensor(6e6, dtype=torch.float64)
+    )
+    normal = segment.cq(beam)
+    skew = segment.sq(beam)
+    torch.testing.assert_close(normal.px, -0.3 * beam.x)
+    torch.testing.assert_close(normal.py, 0.3 * beam.y)
+    torch.testing.assert_close(skew.px, 0.2 * beam.y)
+    torch.testing.assert_close(skew.py, 0.2 * beam.x)
+
+
 def test_bmad_tutorial():
     """Test importing the lattice example file from the Bmad and Tao tutorial."""
     file_path = "tests/resources/bmad_tutorial_lattice.bmad"

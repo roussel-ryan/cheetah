@@ -13,6 +13,8 @@
 - Add opt-in source-resolved nonlinear `Sextupole` particle tracking
 - Add differentiable and vectorised history-dependent 1D CSR through `Segment.track_with_csr`, including CIC charge deposition and downstream transients.
 - Extend CSR tracking to source-resolved RF slices and projected tilted-bend geometry while retaining the original RF grid and physical fringes
+- Add opt-in longitudinal mode wake helpers with vectorised CIC/FFT convolution and a FACET-II benchmark through TD11390
+- Integrate serializable midpoint mode wakes into nonlinear traveling-wave cavities and CSR slicing, with a wake-enabled full FACET-II model.
 
 ### 🐛 Bug fixes
 

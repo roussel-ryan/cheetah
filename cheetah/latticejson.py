@@ -203,7 +203,7 @@ def parse_element(
     converted_params = {
         key: (
             parse_element(value, lattice_dict, sanitize_name, device, dtype)
-            if key != "tracking_method"
+            if key not in ("tracking_method", "wake_convention")
             and isinstance(value, str)
             and value in lattice_dict["elements"]
             else nontorch2feature(value, device, dtype)

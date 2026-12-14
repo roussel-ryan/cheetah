@@ -34,3 +34,6 @@ Utils
 .. automodule:: utils.vector
     :members:
     :undoc-members:
+
+.. automodule:: utils.wakefields
+    :members:

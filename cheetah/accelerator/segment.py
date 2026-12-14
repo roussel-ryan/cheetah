@@ -619,7 +619,9 @@ class Segment(Element):
         Physical fringes and the original RF grid are retained. Finite Taylor
         transfer maps transport normally without internal CSR kicks.
         Track the entire CSR region in one call to retain upstream history.
-        Ordinary ``track`` and saved lattice settings remain unchanged.
+        Enabled cavity wakes are retained once at each physical midpoint,
+        including when a CSR interval crosses it. Ordinary ``track`` includes
+        those saved wakes but does not enable CSR.
         """
         for incoming in self.beam_along_segment_with_csr(
             incoming, num_bins, num_steps, split_points

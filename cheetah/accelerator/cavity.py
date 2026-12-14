@@ -16,6 +16,7 @@ from cheetah.utils import (
     compute_relativistic_factors,
 )
 from cheetah.utils.autograd import log1pdiv
+from cheetah.utils.wakefields import track_longitudinal_wake
 
 generate_unique_name = UniqueNameGenerator(prefix="unnamed_element")
 
@@ -57,6 +58,17 @@ class Cavity(Element):
         ``"drift_kick_drift"`` uses symplectic traveling-wave particle tracking,
         including phase slip, exact time of flight, and RF fringe kicks.
     :param num_steps: Number of active-body integration steps for particle tracking.
+    :param wake: Enable a longitudinal mode wake at the physical cavity midpoint.
+        Requires traveling-wave ``drift_kick_drift`` particle tracking.
+    :param wake_modes: Tensor ``(..., num_modes, 4)`` containing amplitude [V/C],
+        damping [1/m], wave number [rad/m] and phase [turns]. The causal kernel is
+        ``A exp(-d s) sin(2 pi phi - k s)``. Independent of RF frequency.
+    :param wake_num_bins: CIC/FFT grid size. Refine to check numerical convergence.
+    :param wake_scale_with_length: Multiply mode amplitudes by the total cavity
+        length. When enabled, supplied amplitudes have units V/C/m.
+    :param wake_convention: ``energy`` applies an energy kick at fixed tau;
+        ``bmad`` applies a momentum kick at fixed Bmad z for electrons/positrons.
+    :param wake_z_max: Optional positive maximum live bunch extent in metres.
     """
 
     supported_tracking_methods = ["cavity", "drift_kick_drift"]
@@ -76,6 +88,12 @@ class Cavity(Element):
         active_length: torch.Tensor | None = None,
         tracking_method: Literal["cavity", "drift_kick_drift"] = "cavity",
         num_steps: int = 256,
+        wake: bool = False,
+        wake_modes: torch.Tensor | None = None,
+        wake_num_bins: int = 8192,
+        wake_scale_with_length: bool = False,
+        wake_convention: Literal["energy", "bmad"] = "energy",
+        wake_z_max: torch.Tensor | None = None,
     ) -> None:
         factory_kwargs = {"device": device, "dtype": dtype}
         super().__init__(
@@ -110,6 +128,63 @@ class Cavity(Element):
         ):
             raise ValueError("num_steps must be a positive integer")
         self.num_steps = num_steps
+        for feature, value in (("wake_modes", wake_modes), ("wake_z_max", wake_z_max)):
+            if value is None:
+                self.register_buffer(feature, None)
+            else:
+                self.register_buffer_or_parameter(feature, value)
+        self.wake = wake
+        self.wake_num_bins = wake_num_bins
+        self.wake_scale_with_length = wake_scale_with_length
+        self.wake_convention = wake_convention
+        if self.wake:
+            self._validate_wake()
+
+    def _validate_wake(self) -> None:
+        """Reject unsupported settings, including configurations changed after init."""
+        if (
+            self.tracking_method != "drift_kick_drift"
+            or self.cavity_type != "traveling_wave"
+        ):
+            raise ValueError("Cavity wakes require traveling_wave drift_kick_drift")
+        if (
+            self.wake_modes is None
+            or self.wake_modes.ndim < 2
+            or self.wake_modes.shape[-1] != 4
+            or self.wake_modes.shape[-2] == 0
+        ):
+            raise ValueError("wake=True requires wake_modes shaped (..., num_modes, 4)")
+        if (
+            isinstance(self.wake_num_bins, bool)
+            or not isinstance(self.wake_num_bins, int)
+            or self.wake_num_bins < 4
+        ):
+            raise ValueError("wake_num_bins must be an integer of at least four")
+        if self.wake_convention not in ("energy", "bmad"):
+            raise ValueError("wake_convention must be 'energy' or 'bmad'")
+
+    def _apply_wake(self, incoming: ParticleBeam) -> ParticleBeam:
+        """Apply the integrated physical-cavity wake once, independent of slicing."""
+        modes = self.wake_modes
+        if self.wake_scale_with_length:
+            modes = torch.cat(
+                (
+                    modes[..., :1] * self.length[..., None, None],
+                    modes[..., 1:].expand(
+                        *torch.broadcast_shapes(modes.shape[:-2], self.length.shape),
+                        modes.shape[-2],
+                        3,
+                    ),
+                ),
+                dim=-1,
+            )
+        return track_longitudinal_wake(
+            incoming,
+            modes,
+            self.wake_num_bins,
+            convention=self.wake_convention,
+            z_max=self.wake_z_max,
+        )
 
     @property
     def is_active(self) -> bool:
@@ -117,12 +192,14 @@ class Cavity(Element):
 
     @property
     def is_skippable(self) -> bool:
-        return self.tracking_method == "cavity" and not self.is_active
+        return self.tracking_method == "cavity" and not self.is_active and not self.wake
 
     @cache_transfer_map
     def first_order_transfer_map(
         self, energy: torch.Tensor, species: Species
     ) -> torch.Tensor:
+        if self.wake:
+            raise ValueError("A collective cavity wake cannot be represented by a map")
         if self.tracking_method == "drift_kick_drift":
 
             def track_coordinates(coordinates):
@@ -153,6 +230,11 @@ class Cavity(Element):
 
     def track(self, incoming: Beam) -> Beam:
         """Track through the active RF region and any symmetric inactive end drifts."""
+        if self.wake:
+            self._validate_wake()
+            if not isinstance(incoming, ParticleBeam):
+                raise TypeError("Cavity wake tracking requires a ParticleBeam")
+            return self.track_slice(incoming, 0.0, 1.0, incoming.energy)
         if self.tracking_method == "drift_kick_drift":
             if not isinstance(incoming, ParticleBeam):
                 raise TypeError("Nonlinear cavity tracking requires a ParticleBeam")
@@ -187,11 +269,23 @@ class Cavity(Element):
         end: float,
         entrance_energy: torch.Tensor,
     ) -> ParticleBeam:
-        """Track a fractional interval on the original RF grid, without new fringes."""
+        """Track original RF slices; apply any midpoint wake in (start, end] once."""
         if self.tracking_method != "drift_kick_drift":
             raise ValueError("RF slicing requires drift_kick_drift tracking")
         if not 0.0 <= start < end <= 1.0:
             raise ValueError("RF slicing requires 0 <= start < end <= 1")
+        if self.wake:
+            self._validate_wake()
+            if not isinstance(incoming, ParticleBeam):
+                raise TypeError("Cavity wake tracking requires a ParticleBeam")
+            if start < 0.5 <= end:
+                incoming = self._track_drift_kick_drift(
+                    incoming, start=start, end=0.5, entrance_energy=entrance_energy
+                )
+                incoming = self._apply_wake(incoming)
+                if end == 0.5:
+                    return incoming
+                start = 0.5
         return self._track_drift_kick_drift(
             incoming, start=start, end=end, entrance_energy=entrance_energy
         )
@@ -654,4 +748,10 @@ class Cavity(Element):
             "cavity_type",
             "active_length",
             "num_steps",
+            "wake",
+            "wake_modes",
+            "wake_num_bins",
+            "wake_scale_with_length",
+            "wake_convention",
+            "wake_z_max",
         ]

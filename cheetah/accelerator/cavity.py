@@ -24,6 +24,14 @@ class Cavity(Element):
     """
     Accelerating cavity in a particle accelerator.
 
+    Traveling-wave transverse transport follows the Bmad `lcavity` convention:
+    the body map and entrance/exit RF focusing use exact reference momenta rather
+    than an ultrarelativistic approximation. `active_length` corresponds to Bmad's
+    `L_ACTIVE`, with symmetric inactive end drifts included in the total `length`.
+    Comparisons to Bmad use `phase = -360 * PHI0` in degrees.
+    The legacy longitudinal model is unchanged; transverse agreement does not imply
+    full longitudinal agreement with Bmad.
+
     NOTE: When computing the gradient on cavities with exactly zero energy gain, it is
         possible that some gradient components are lost. This is unlikely to cause
         (therefore do not hesitate to have cavities with zero voltage in your lattice),

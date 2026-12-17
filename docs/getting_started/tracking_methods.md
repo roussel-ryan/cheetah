@@ -90,11 +90,37 @@ Combined-function bends (`k1 != 0`) are not supported by this full-fringe mode.
 The existing `"linear_edge"` option and legacy `"cavity"` tracking remain the
 defaults and retain their previous behavior.
 
-These methods are vectorised, differentiable, and serialisable. They do not
-include CSR, wakes, or other collective effects. The physical reference is
+These methods are vectorised, differentiable, and serialisable. Without
+additional collective options, they do not include CSR or wakes. The physical reference is
 Bmad's standard [RF integration](https://github.com/bmad-sim/bmad-ecosystem/blob/main/bmad/low_level/track_a_lcavity.f90)
 and [dipole fringe model](https://github.com/bmad-sim/bmad-ecosystem/blob/main/bmad/modules/fringe_mod.f90);
 the implementation uses native PyTorch transport, not externally supplied maps.
+
+### Source-compatible cavity wakes
+
+Nonlinear travelling-wave cavities can opt into longitudinal wakes with
+`wake=True` and a populated `wake_modes` tensor. The `"bmad"` wake convention
+is a physical momentum kick at fixed Bmad longitudinal position. Existing
+conventions and wake-disabled transport are unchanged.
+
+`wake_convention="bmad_20260508_source"` instead reproduces the tested
+Bmad 20260508 reference bookkeeping: the denominator is the physical cavity
+owner's exit momentum, while the local RF reference is selected from
+`wake_reference_position`. Supply this tensor in metres relative to the
+physical cavity entrance, derived from the source tracking piece's RF
+bookkeeping. Use the actual slice endpoint for ordinary/interior pieces;
+Bmad's last-super-slave slice instead receives the cavity exit reference.
+It is not necessarily exactly `length / 2`, because absolute position
+roundoff and super-slave ownership affect the reference.
+This option requires float64 geometry and explicit metadata; it never chooses
+a cavity-specific rule from the element name. The physical kick remains at
+the midpoint and is applied once across RF/CSR slices.
+
+The metadata is serialised and recomputes the RF index when `num_steps`
+changes. Regenerate it after changing source geometry or placement. Gradients
+through voltage, phase and wake amplitudes remain available, but the
+version-specific RF-boundary choice is discrete. This compatibility mode is
+not a correction to the physical wake model or a claim of CSR convergence.
 
 ### History-Dependent 1D CSR
 

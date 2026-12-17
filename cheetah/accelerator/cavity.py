@@ -3,9 +3,6 @@ from typing import Literal
 
 import matplotlib.pyplot as plt
 import torch
-from matplotlib.patches import Rectangle
-from scipy import constants
-
 from cheetah.accelerator.drift import Drift
 from cheetah.accelerator.element import Element
 from cheetah.particles import Beam, ParameterBeam, ParticleBeam, Species
@@ -17,6 +14,8 @@ from cheetah.utils import (
 )
 from cheetah.utils.autograd import log1pdiv
 from cheetah.utils.wakefields import track_longitudinal_wake
+from matplotlib.patches import Rectangle
+from scipy import constants
 
 generate_unique_name = UniqueNameGenerator(prefix="unnamed_element")
 
@@ -68,7 +67,20 @@ class Cavity(Element):
         length. When enabled, supplied amplitudes have units V/C/m.
     :param wake_convention: ``energy`` applies an energy kick at fixed tau;
         ``bmad`` applies a momentum kick at fixed Bmad z for electrons/positrons.
+        ``bmad_20260508`` is an opt-in compatibility mode that normalizes the
+        wake with the physical cavity exit reference momentum, reproducing the
+        observed behavior of Bmad 20260508. It is not the direct physical kick.
+        ``bmad_20260508_post_midpoint`` uses the reference momentum after an
+        RF kick at the midpoint, when present. It is a separately opt-in
+        compatibility approximation tested on LCLS K21_3C.
+        ``bmad_20260508_source`` derives the wake reference from source RF
+        bookkeeping using ``wake_reference_position``, without cavity-name rules.
     :param wake_z_max: Optional positive maximum live bunch extent in metres.
+    :param wake_reference_position: Source bookkeeping position relative to the
+        physical cavity entrance [m], required by ``bmad_20260508_source``.
+        This selects the reference momentum, not the physical kick location.
+        Reconvert after changing source geometry or placement. Source-compatible
+        bookkeeping requires float64 geometry; the physical default is unchanged.
     """
 
     supported_tracking_methods = ["cavity", "drift_kick_drift"]
@@ -92,8 +104,15 @@ class Cavity(Element):
         wake_modes: torch.Tensor | None = None,
         wake_num_bins: int = 8192,
         wake_scale_with_length: bool = False,
-        wake_convention: Literal["energy", "bmad"] = "energy",
+        wake_convention: Literal[
+            "energy",
+            "bmad",
+            "bmad_20260508",
+            "bmad_20260508_post_midpoint",
+            "bmad_20260508_source",
+        ] = "energy",
         wake_z_max: torch.Tensor | None = None,
+        wake_reference_position: torch.Tensor | None = None,
     ) -> None:
         factory_kwargs = {"device": device, "dtype": dtype}
         super().__init__(
@@ -128,7 +147,11 @@ class Cavity(Element):
         ):
             raise ValueError("num_steps must be a positive integer")
         self.num_steps = num_steps
-        for feature, value in (("wake_modes", wake_modes), ("wake_z_max", wake_z_max)):
+        for feature, value in (
+            ("wake_modes", wake_modes),
+            ("wake_z_max", wake_z_max),
+            ("wake_reference_position", wake_reference_position),
+        ):
             if value is None:
                 self.register_buffer(feature, None)
             else:
@@ -160,10 +183,44 @@ class Cavity(Element):
             or self.wake_num_bins < 4
         ):
             raise ValueError("wake_num_bins must be an integer of at least four")
-        if self.wake_convention not in ("energy", "bmad"):
-            raise ValueError("wake_convention must be 'energy' or 'bmad'")
+        if self.wake_convention not in (
+            "energy",
+            "bmad",
+            "bmad_20260508",
+            "bmad_20260508_post_midpoint",
+            "bmad_20260508_source",
+        ):
+            raise ValueError("Unsupported wake_convention")
+        if self.wake_convention == "bmad_20260508_source":
+            position = self.wake_reference_position
+            active = self.length if self.active_length is None else self.active_length
+            if position is None:
+                raise ValueError(
+                    "Source wake bookkeeping requires wake_reference_position"
+                )
+            if any(
+                value.dtype != torch.float64
+                for value in (position, self.length, active)
+            ):
+                raise ValueError("Source wake bookkeeping requires float64 geometry")
+            if not torch.all(
+                torch.isfinite(position) & (position >= 0.0) & (position <= self.length)
+            ):
+                raise ValueError("wake_reference_position must lie within the cavity")
 
-    def _apply_wake(self, incoming: ParticleBeam) -> ParticleBeam:
+    def _bmad_wake_reference_fraction(self) -> torch.Tensor:
+        """Reproduce Bmad's position-based RF index, including boundary roundoff."""
+        active = self.length if self.active_length is None else self.active_length
+        step_length = active * (1.0 / self.num_steps)
+        relative = (
+            self.wake_reference_position - 0.5 * (self.length - active)
+        ) / step_length
+        index = torch.where(relative <= 0.0, 0.0, relative.trunc() + 1.0)
+        return ((index - 0.5) / self.num_steps).clamp(0.0, 1.0)
+
+    def _apply_wake(
+        self, incoming: ParticleBeam, entrance_energy: torch.Tensor
+    ) -> ParticleBeam:
         """Apply the integrated physical-cavity wake once, independent of slicing."""
         modes = self.wake_modes
         if self.wake_scale_with_length:
@@ -178,11 +235,54 @@ class Cavity(Element):
                 ),
                 dim=-1,
             )
+        convention = self.wake_convention
+        if convention in (
+            "bmad_20260508",
+            "bmad_20260508_post_midpoint",
+            "bmad_20260508_source",
+        ):
+            mass = incoming.species.mass_eV
+            gain = -(
+                self.voltage
+                * self.phase.deg2rad().cos()
+                * incoming.species.num_elementary_charges
+            )
+            exit_energy = entrance_energy + gain
+            if not torch.all(torch.isfinite(exit_energy) & (exit_energy > mass)):
+                raise ValueError("Cavity exit reference energy must exceed rest energy")
+            wake_reference_energy = incoming.energy
+            if convention == "bmad_20260508_source":
+                wake_reference_energy = (
+                    entrance_energy + gain * self._bmad_wake_reference_fraction()
+                )
+            elif (
+                convention == "bmad_20260508_post_midpoint" and self.num_steps % 2 == 0
+            ):
+                wake_reference_energy = wake_reference_energy + gain / self.num_steps
+            if not torch.all(
+                torch.isfinite(wake_reference_energy) & (wake_reference_energy > mass)
+            ):
+                raise ValueError("Wake reference energy must exceed rest energy")
+            midpoint_momentum = (wake_reference_energy.square() - mass.square()).sqrt()
+            exit_momentum = (exit_energy.square() - mass.square()).sqrt()
+            scale = midpoint_momentum / exit_momentum
+            modes = torch.cat(
+                (
+                    modes[..., :1] * scale[..., None, None],
+                    modes[..., 1:].expand(
+                        *torch.broadcast_shapes(modes.shape[:-2], scale.shape),
+                        modes.shape[-2],
+                        3,
+                    ),
+                ),
+                dim=-1,
+            )
+            convention = "bmad"
         return track_longitudinal_wake(
             incoming,
             modes,
             self.wake_num_bins,
-            convention=self.wake_convention,
+            convention=convention,
             z_max=self.wake_z_max,
         )
 
@@ -282,7 +382,7 @@ class Cavity(Element):
                 incoming = self._track_drift_kick_drift(
                     incoming, start=start, end=0.5, entrance_energy=entrance_energy
                 )
-                incoming = self._apply_wake(incoming)
+                incoming = self._apply_wake(incoming, entrance_energy)
                 if end == 0.5:
                     return incoming
                 start = 0.5
@@ -754,4 +854,5 @@ class Cavity(Element):
             "wake_scale_with_length",
             "wake_convention",
             "wake_z_max",
+            "wake_reference_position",
         ]

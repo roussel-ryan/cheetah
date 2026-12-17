@@ -39,6 +39,10 @@ Accelerator
     :members:
     :undoc-members:
 
+.. automodule:: accelerator.longitudinal_wake
+    :members:
+    :undoc-members:
+
 .. automodule:: accelerator.marker
     :members:
     :undoc-members:
@@ -106,6 +110,12 @@ length. These modes are independent of the accelerating RF frequency.
 ``wake_convention="energy"`` (default) applies an energy kick at fixed tau.
 ``wake_convention="bmad"`` uses Bmad's short-range mode convention: momentum
 kick at fixed z, sampled in -z, for electrons/positrons.
+``wake_convention="bmad_20260508"`` is an opt-in cavity normalization
+compatibility mode, not the direct physical wake calculation.
+``wake_convention="bmad_20260508_post_midpoint"`` is a separate opt-in
+approximation that uses the reference momentum after an RF kick at the midpoint,
+if present. It has been tested locally against Bmad 20260508 for LCLS K21_3C;
+it is not a generally validated Bmad convention.
 ``wake_z_max`` optionally rejects a live bunch longer than the fitted domain.
 Refine ``wake_num_bins`` to check CIC/FFT discretisation; its default is not
 a convergence guarantee for a particular wake fit.
@@ -115,3 +125,6 @@ tensors follow device/dtype moves and support autograd. ``wake=False`` retains
 the original RF transport. ``Segment.track_with_csr`` retains enabled wakes
 exactly once at each cavity midpoint, even across source or CSR slice
 boundaries; no separate wake kick should be inserted by the caller.
+``LongitudinalWake`` applies the same integrated mode kick at a zero-length
+location, for example a resistive-wall wake marker. Its amplitudes must already
+include any source scaling. It is also retained during CSR tracking.

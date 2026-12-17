@@ -7,6 +7,7 @@ from .dipole import Dipole  # noqa: F401
 from .drift import Drift  # noqa: F401
 from .element import Element  # noqa: F401
 from .horizontal_corrector import HorizontalCorrector  # noqa: F401
+from .longitudinal_wake import LongitudinalWake  # noqa: F401
 from .marker import Marker  # noqa: F401
 from .multipole import Multipole  # noqa: F401
 from .patch import Patch  # noqa: F401

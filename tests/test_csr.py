@@ -42,6 +42,55 @@ def section(angle=0.1, length=1.0):
     )
 
 
+def test_csr_reference_roll_preserves_tilted_geometry(beam):
+    roll = torch.tensor(0.3, dtype=torch.float64, requires_grad=True)
+    bend = section().elements[0]
+    tilted = section()
+    tilted.elements[0].tilt = roll
+    tilted.elements.append(section(angle=-0.05).elements[0])
+    rolled = cheetah.Segment(
+        [
+            cheetah.Patch(tilt=roll, dtype=torch.float64),
+            bend,
+            cheetah.Patch(tilt=-roll, dtype=torch.float64),
+            cheetah.Drift(
+                torch.tensor(0.5, dtype=torch.float64),
+                tracking_method="drift_kick_drift",
+            ),
+            section(angle=-0.05).elements[0],
+        ]
+    )
+    expected = tilted.track_with_csr(beam, 16, 2)
+    actual = rolled.track_with_csr(beam, 16, 2)
+    torch.testing.assert_close(
+        actual.particles, expected.particles, atol=2e-13, rtol=1e-10
+    )
+    actual_gradient = torch.autograd.grad(actual.p.sum(), roll, retain_graph=True)[0]
+    expected_gradient = torch.autograd.grad(expected.p.sum(), roll)[0]
+    assert torch.isfinite(actual_gradient) and actual_gradient != 0
+    torch.testing.assert_close(
+        actual_gradient, expected_gradient, atol=1e-13, rtol=1e-7
+    )
+    no_csr = tilted.track(beam)
+    assert (expected.p - no_csr.p).abs().max() > 1e-9
+
+
+def test_csr_rejects_non_roll_patch(beam):
+    patch = cheetah.Patch(pitch=torch.tensor([0.01, 0.0], dtype=torch.float64))
+    with pytest.raises(ValueError, match="only pure reference-roll patches"):
+        cheetah.Segment([patch, *section().elements]).track_with_csr(beam, 16, 2)
+
+
+def test_csr_retains_thin_wake(beam):
+    modes = torch.tensor([[2e14, 800.0, 300.0, 0.25]], dtype=torch.float64)
+    wake = cheetah.LongitudinalWake(modes, wake_num_bins=1024, dtype=torch.float64)
+    lattice = cheetah.Segment([wake])
+    expected = lattice.track(beam)
+    actual = lattice.track_with_csr(beam, 16, 2)
+    torch.testing.assert_close(actual.particles, expected.particles)
+    assert (actual.p - beam.p).abs().max() > 0
+
+
 def test_cic_integrated_triangle(beam):
     """CIC quadrature must equal the exact bin-integrated triangular density."""
     z, q = beam.tau, beam.particle_charges

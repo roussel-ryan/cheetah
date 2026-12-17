@@ -617,7 +617,8 @@ class Segment(Element):
         ``split_points`` optionally preserves source-piece boundaries inside
         each flattened element; ``num_steps`` applies to each finite piece.
         Physical fringes and the original RF grid are retained. Finite Taylor
-        transfer maps transport normally without internal CSR kicks.
+        transfer maps transport normally without internal CSR kicks. Pure
+        reference-roll patches rotate the subsequent reference trajectory.
         Track the entire CSR region in one call to retain upstream history.
         Enabled cavity wakes are retained once at each physical midpoint,
         including when a CSR interval crosses it. Ordinary ``track`` includes

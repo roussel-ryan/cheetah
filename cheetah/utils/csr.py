@@ -563,6 +563,7 @@ def track_csr(
     from cheetah.accelerator.horizontal_corrector import HorizontalCorrector
     from cheetah.accelerator.marker import Marker
     from cheetah.accelerator.multipole import Multipole
+    from cheetah.accelerator.patch import Patch
     from cheetah.accelerator.quadrupole import Quadrupole
     from cheetah.accelerator.screen import Screen
     from cheetah.accelerator.sextupole import Sextupole
@@ -597,6 +598,7 @@ def track_csr(
     if len(split_points) != len(elements):
         raise ValueError("CSR split_points must match the flattened element count")
     lengths, angles, tilts = [], [], []
+    reference_roll = torch.zeros_like(incoming.energy)
     for element, points in zip(elements, split_points, strict=True):
         if any(not 0.0 < point < 1.0 for point in points) or any(
             right <= left for left, right in zip(points, points[1:])
@@ -609,6 +611,17 @@ def track_csr(
         if (element.length == 0.0).all():
             if points:
                 raise ValueError("CSR cannot split a zero-length element")
+            if isinstance(element, Patch):
+                if (
+                    not torch.isfinite(element.tilt).all()
+                    or (element.position_offset != 0.0).any()
+                    or (element.pitch != 0.0).any()
+                    or (element.time_offset != 0.0).any()
+                    or (element.energy_offset != 0.0).any()
+                ):
+                    raise ValueError("CSR supports only pure reference-roll patches")
+                reference_roll = reference_roll + element.tilt
+                continue
             inactive_corrector = (
                 isinstance(element, (HorizontalCorrector, VerticalCorrector))
                 and (element.angle == 0.0).all()
@@ -668,7 +681,7 @@ def track_csr(
                 else torch.zeros_like(element.length)
             )
             tilts.append(
-                element.tilt
+                element.tilt + reference_roll
                 if isinstance(element, Dipole)
                 else torch.zeros_like(element.length)
             )

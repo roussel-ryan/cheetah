@@ -241,14 +241,44 @@ class _CSRPath:
             cubic,
         )
 
+    def _observer_path_length(
+        self, observer: torch.Tensor, state: tuple
+    ) -> torch.Tensor:
+        _, _, _, _, _, oi, ol, oc, _, oh = state
+        observer_index = oi[..., 0]
+        observer_slope = self.slope.gather(-1, observer_index[..., None])
+        arc_excess = self.arc_excess.gather(-1, observer_index[..., None])
+        arc_excess = (
+            arc_excess
+            + (
+                observer_slope.square() * ol
+                + observer_slope * oc * ol.square()
+                + (oc.square() + 2 * observer_slope * oh) * ol**3 / 3
+                + oc * oh * ol**4 / 2
+                + oh.square() * ol**5 / 5
+            )
+            / 2
+        )
+        return observer[..., None] + arc_excess
+
     def geometry(
-        self, source: torch.Tensor, observer: torch.Tensor, moments: tuple | None = None
+        self,
+        source: torch.Tensor,
+        observer: torch.Tensor,
+        moments: tuple | None = None,
+        *,
+        observer_geometry: tuple | None = None,
+        derivatives: bool = True,
     ) -> tuple:
         """Evaluate the retarded chord, path excess and endpoint angles stably."""
         sx, sz, st, si1, si2, index, local, curvature, theta, cubic = self.at(
             source, moments
         )
-        ox, oz, ot, oi1, oi2, oi, ol, oc, _, oh = self.at(observer[..., None], moments)
+        if observer_geometry is None:
+            observer_state = self.at(observer[..., None], moments)
+        else:
+            observer_state, _ = observer_geometry
+        ox, oz, ot, oi1, oi2, oi, ol, oc, _, oh = observer_state
         dx, dz = ox - sx, oz - sz
         distance = torch.sqrt(dx.square() + dz.square())
         theta_l = torch.atan2(dx, dz)
@@ -267,6 +297,15 @@ class _CSRPath:
             midpoint_curvature.square() * ds**3 / 24 + oh.square() * ds**5 / 360,
             excess,
         )
+        if not derivatives:
+            if observer_geometry is None:
+                path_length = self._observer_path_length(observer, observer_state)
+            else:
+                _, path_length = observer_geometry
+            excess = torch.where(
+                index < 0, path_length - oz - dx.square() / (distance + dz), excess
+            )
+            return distance, excess
         theta_sl = torch.where(
             same, -midpoint_curvature * ds / 2 + oh * ds.square() / 6, st - theta_l
         )
@@ -289,21 +328,7 @@ class _CSRPath:
             - oh.square() * ds**4 / 72,
             derivative_excess,
         )
-        observer_index = oi[..., 0]
-        observer_slope = self.slope.gather(-1, observer_index[..., None])
-        arc_excess = self.arc_excess.gather(-1, observer_index[..., None])
-        arc_excess = (
-            arc_excess
-            + (
-                observer_slope.square() * ol
-                + observer_slope * oc * ol.square()
-                + (oc.square() + 2 * observer_slope * oh) * ol**3 / 3
-                + oc * oh * ol**4 / 2
-                + oh.square() * ol**5 / 5
-            )
-            / 2
-        )
-        path_length = observer[..., None] + arc_excess
+        path_length = self._observer_path_length(observer, observer_state)
         before = index < 0
         excess = torch.where(
             before, path_length - oz - dx.square() / (distance + dz), excess
@@ -361,9 +386,20 @@ class _CSRPath:
         upper = observer[..., None].expand_as(lower)
         # Solve the monotone retardation equation without retaining 60 iteration graphs.
         with torch.no_grad():
+            observer_state = self.at(observer[..., None], moments)
+            observer_geometry = (
+                observer_state,
+                self._observer_path_length(observer, observer_state),
+            )
             for _ in range(60):
                 source = (lower + upper) / 2
-                distance, excess, *_ = self.geometry(source, observer, moments)
+                distance, excess = self.geometry(
+                    source,
+                    observer,
+                    moments,
+                    observer_geometry=observer_geometry,
+                    derivatives=False,
+                )
                 residual = distance / (2 * gamma2) + excess - target
                 lower = torch.where(residual > 0.0, source, lower)
                 upper = torch.where(residual > 0.0, upper, source)

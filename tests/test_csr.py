@@ -4,7 +4,7 @@ import pytest
 import torch
 
 import cheetah
-from cheetah.utils.csr import csr_deposit
+from cheetah.utils.csr import _CSRPath, csr_deposit
 
 
 @pytest.fixture
@@ -129,6 +129,64 @@ def test_csr_vectorisation(beam):
                     rtol=1e-9,
                     atol=2e-14,
                 )
+
+
+@pytest.mark.parametrize("with_moments", [False, True])
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="CUDA is unavailable"
+            ),
+        ),
+    ],
+)
+def test_csr_cached_retardation_geometry(with_moments, device):
+    lengths = torch.tensor(
+        [[0.6, 1.1, 0.3], [0.8, 0.9, 0.6]], dtype=torch.float64, device=device
+    )
+    angles = torch.tensor(
+        [[0.0, 0.12, -0.07], [0.04, -0.08, 0.03]], dtype=torch.float64, device=device
+    )
+    tilts = torch.tensor(
+        [[0.0, 0.1, -0.05], [0.0, -0.2, 0.1]], dtype=torch.float64, device=device
+    )
+    path = _CSRPath(lengths, angles, tilts)
+    observer = path.starts[..., 2] + path.chords[..., 2] / 2
+    source = torch.stack(
+        (-torch.ones_like(observer), path.starts[..., 0] + 0.1, observer - 0.05),
+        dim=-1,
+    )
+    moments = None
+    if with_moments:
+        reference = path.at(observer[..., None])[2]
+        shifted = path.theta - reference
+        zero = torch.zeros_like(path.chords[..., :1])
+        moments = (
+            reference,
+            torch.cat((zero, (shifted * path.chords).cumsum(-1)), -1),
+            torch.cat(
+                (
+                    zero,
+                    (
+                        shifted.square() * path.chords
+                        + 2 * path.arc_excess.diff(dim=-1)
+                    ).cumsum(-1),
+                ),
+                -1,
+            ),
+        )
+    state = path.at(observer[..., None], moments)
+    cache = state, path._observer_path_length(observer, state)
+    expected = path.geometry(source, observer, moments)[:2]
+    actual = path.geometry(
+        source, observer, moments, observer_geometry=cache, derivatives=False
+    )
+    for value, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(value, reference, rtol=0, atol=0)
 
 
 def test_csr_gradients(beam):

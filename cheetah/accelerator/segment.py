@@ -608,6 +608,8 @@ class Segment(Element):
         num_bins: int = 64,
         num_steps: int = 20,
         split_points: list[list[float]] | None = None,
+        *,
+        csr_model: str = "cheetah",
     ) -> ParticleBeam:
         """Track with differentiable, vectorised, history-dependent 1D CSR.
 
@@ -623,9 +625,14 @@ class Segment(Element):
         Enabled cavity wakes are retained once at each physical midpoint,
         including when a CSR interval crosses it. Ordinary ``track`` includes
         those saved wakes but does not enable CSR.
+
+        ``csr_model="pydfcsr_1d"`` selects an experimental ultrarelativistic
+        pyDFCSR model instead. It uses only the current or most recent bend,
+        requires an installed pyDFCSR, equal-charge unbatched electrons on CPU,
+        and must run under ``torch.no_grad()``. It is not Bmad's CSR model.
         """
         for incoming in self.beam_along_segment_with_csr(
-            incoming, num_bins, num_steps, split_points
+            incoming, num_bins, num_steps, split_points, csr_model=csr_model
         ):
             pass
         return incoming
@@ -636,12 +643,19 @@ class Segment(Element):
         num_bins: int = 64,
         num_steps: int = 20,
         split_points: list[list[float]] | None = None,
+        *,
+        csr_model: str = "cheetah",
     ) -> Iterator[ParticleBeam]:
         """Yield input and flattened element exits while retaining the CSR history."""
         from cheetah.utils.csr import track_csr
 
         yield from track_csr(
-            self.flattened().elements, incoming, num_bins, num_steps, split_points
+            self.flattened().elements,
+            incoming,
+            num_bins,
+            num_steps,
+            split_points,
+            csr_model=csr_model,
         )
 
     def split(self, resolution: torch.Tensor) -> list[Element]:

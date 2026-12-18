@@ -179,13 +179,57 @@ def test_csr_cached_retardation_geometry(with_moments, device):
                 -1,
             ),
         )
-    state = path.at(observer[..., None], moments)
-    cache = state, path._observer_path_length(observer, state)
-    expected = path.geometry(source, observer, moments)[:2]
-    actual = path.geometry(
-        source, observer, moments, observer_geometry=cache, derivatives=False
-    )
+    with torch.no_grad():
+        state = path.at(observer[..., None], moments)
+        cache = state, path._observer_path_length(observer, state)
+        expected = path.geometry(source, observer, moments)[:2]
+        actual = path.geometry(
+            source, observer, moments, observer_geometry=cache, derivatives=False
+        )
+        if with_moments and device == "cpu":
+            gamma2 = torch.full((2, 1), 100.0**2, dtype=torch.float64, device=device)
+            target = expected[0] / (2 * gamma2) + expected[1]
+            lower = torch.minimum(
+                torch.zeros_like(target), observer[..., None] - 4 * gamma2 * target
+            )
+            upper = observer[..., None].expand_as(lower)
+            optimized = path._bisect(
+                lower, upper, target, gamma2, observer, moments, cache
+            )
+            for _ in range(60):
+                midpoint = (lower + upper) / 2
+                distance, excess = path.geometry(
+                    midpoint,
+                    observer,
+                    moments,
+                    observer_geometry=cache,
+                    derivatives=False,
+                )
+                residual = distance / (2 * gamma2) + excess - target
+                lower = torch.where(residual > 0, midpoint, lower)
+                upper = torch.where(residual > 0, upper, midpoint)
+            torch.testing.assert_close(optimized, (lower + upper) / 2, rtol=0, atol=0)
+            torch.testing.assert_close(optimized, source, rtol=0, atol=1e-10)
     for value, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(value, reference, rtol=0, atol=0)
+
+
+def test_csr_retardation_geometry_with_gradients():
+    lengths = torch.tensor([0.6, 1.1], dtype=torch.float64, requires_grad=True)
+    angles = torch.tensor([0.02, 0.1], dtype=torch.float64, requires_grad=True)
+    path = _CSRPath(lengths, angles)
+    observer = path.starts[-2] + path.chords[-1] / 2
+    source = torch.tensor([-0.5, 0.2, 0.8], dtype=torch.float64, requires_grad=True)
+    expected = path.geometry(source, observer)[:2]
+    actual = path.geometry(source, observer, derivatives=False)
+    for value, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(value, reference, rtol=0, atol=0)
+    variables = (lengths, angles, source)
+    expected_grad = torch.autograd.grad(
+        sum(value.sum() for value in expected), variables, retain_graph=True
+    )
+    actual_grad = torch.autograd.grad(sum(value.sum() for value in actual), variables)
+    for value, reference in zip(actual_grad, expected_grad, strict=True):
         torch.testing.assert_close(value, reference, rtol=0, atol=0)
 
 

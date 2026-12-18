@@ -6,6 +6,7 @@ Space charge, shielding, and the 3D CSR solver are not included.
 """
 
 from collections.abc import Iterator, Sequence
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 import torch
@@ -57,6 +58,98 @@ def csr_deposit(
         (charges[..., None] * weights).flatten(-2),
     )
     return grid, first, width
+
+
+def _bisect_retarded_sources(
+    lower: torch.Tensor,
+    upper: torch.Tensor,
+    target: torch.Tensor,
+    gamma2: torch.Tensor,
+    observer: torch.Tensor,
+    reference: torch.Tensor,
+    boundaries: torch.Tensor,
+    path: torch.Tensor,
+    prefixes: torch.Tensor,
+    observer_state: tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ],
+) -> torch.Tensor:
+    """Solve the no-gradient retardation equation using packed path data."""
+    ox, oz, oi1, oi2, oi, ol, oc, oh, path_length = observer_state
+    for _ in range(60):
+        source = (lower + upper) / 2
+        index = torch.searchsorted(boundaries, source.contiguous(), right=True) - 1
+        index = index.clamp(0, path.shape[-2] - 1)
+        starts, slope, curvature, cubic, theta, position_x, position_z = path.gather(
+            -2, index.unsqueeze(-1).expand(index.shape + (7,))
+        ).unbind(-1)
+        prefix1, prefix2 = prefixes.gather(
+            -2, index.unsqueeze(-1).expand(index.shape + (2,))
+        ).unbind(-1)
+        local = source - starts
+        offset = local * (slope + curvature * local / 2 + cubic * local.square() / 3)
+        sine, cosine = theta.sin(), theta.cos()
+        sx = position_x + local * sine + offset * cosine
+        sz = position_z + local * cosine - offset * sine
+        angle0 = theta + slope - reference
+        si1 = (
+            prefix1
+            + angle0 * local
+            + curvature * local.square() / 2
+            + cubic * local**3 / 3
+        )
+        si2 = (
+            prefix2
+            + angle0.square() * local
+            + angle0 * curvature * local.square()
+            + (curvature.square() + 2 * angle0 * cubic) * local**3 / 3
+            + curvature * cubic * local**4 / 2
+            + cubic.square() * local**5 / 5
+        )
+        before = source < 0.0
+        sx = torch.where(before, 0.0, sx)
+        sz = torch.where(before, source, sz)
+        si1 = torch.where(before, -reference * source, si1)
+        si2 = torch.where(before, reference**2 * source, si2)
+        index = torch.where(before, -1, index)
+        dx, dz = ox - sx, oz - sz
+        distance = torch.sqrt(dx.square() + dz.square())
+        theta_l = torch.atan2(dx, dz)
+        span = observer[..., None] - source
+        relative_theta = theta_l - reference
+        excess = (
+            (oi2 - si2)
+            - 2 * relative_theta * (oi1 - si1)
+            + relative_theta.square() * span
+        ) / 2
+        same = (index == oi) & (index >= 0)
+        ds = ol - local
+        midpoint_curvature = oc + oh * (ol + local)
+        excess = torch.where(
+            same,
+            midpoint_curvature.square() * ds**3 / 24 + oh.square() * ds**5 / 360,
+            excess,
+        )
+        excess = torch.where(
+            index < 0, path_length - oz - dx.square() / (distance + dz), excess
+        )
+        residual = distance / (2 * gamma2) + excess - target
+        lower = torch.where(residual > 0.0, source, lower)
+        upper = torch.where(residual > 0.0, upper, source)
+    return (lower + upper) / 2
+
+
+@lru_cache(maxsize=1)
+def _compiled_bisect_retarded_sources():
+    return torch.jit.script(_bisect_retarded_sources)
 
 
 class _CSRPath:
@@ -179,6 +272,22 @@ class _CSRPath:
             dim=-1,
         )
         self.arc_excess = torch.cat((zero, (integral / 2).cumsum(-1)), dim=-1)
+
+        self._bisection_data = None
+        if self.chords.device.type == "cpu":
+            with torch.no_grad():
+                self._bisection_data = torch.stack(
+                    (
+                        self.starts[..., :-1],
+                        self.slope,
+                        self.curvature,
+                        self.cubic,
+                        self.theta,
+                        self.positions[..., :-1, 0],
+                        self.positions[..., :-1, 1],
+                    ),
+                    dim=-1,
+                )
 
     def at(self, coordinate: torch.Tensor, moments: tuple | None = None) -> tuple:
         """Return position, tangent, integrated angle moments and element index."""
@@ -338,6 +447,41 @@ class _CSRPath:
         )
         return distance, excess, theta_sl, theta_lk, derivative_l, derivative_excess
 
+    def _bisect(
+        self,
+        lower: torch.Tensor,
+        upper: torch.Tensor,
+        target: torch.Tensor,
+        gamma2: torch.Tensor,
+        observer: torch.Tensor,
+        moments: tuple,
+        observer_geometry: tuple,
+    ) -> torch.Tensor:
+        if torch.is_grad_enabled():
+            raise RuntimeError("CSR bisection requires disabled gradients")
+        if self._bisection_data is None:
+            raise RuntimeError("Compiled CSR bisection requires a CPU path")
+        reference, prefix1, prefix2 = moments
+        state, path_length = observer_geometry
+        ox, oz, _, oi1, oi2, oi, ol, oc, _, oh = state
+        batch = torch.broadcast_shapes(lower.shape[:-1], self.chords.shape[:-1])
+        boundaries = self.starts.expand(*batch, self.starts.shape[-1]).contiguous()
+        path = self._bisection_data.expand(*batch, *self._bisection_data.shape[-2:])
+        prefixes = torch.stack((prefix1[..., :-1], prefix2[..., :-1]), dim=-1)
+        prefixes = prefixes.expand(*batch, *prefixes.shape[-2:])
+        return _compiled_bisect_retarded_sources()(
+            lower,
+            upper,
+            target,
+            gamma2,
+            observer,
+            reference,
+            boundaries,
+            path,
+            prefixes,
+            (ox, oz, oi1, oi2, oi, ol, oc, oh, path_length),
+        )
+
     def kernel(
         self,
         width: torch.Tensor,
@@ -391,19 +535,24 @@ class _CSRPath:
                 observer_state,
                 self._observer_path_length(observer, observer_state),
             )
-            for _ in range(60):
-                source = (lower + upper) / 2
-                distance, excess = self.geometry(
-                    source,
-                    observer,
-                    moments,
-                    observer_geometry=observer_geometry,
-                    derivatives=False,
+            if lower.device.type == "cpu":
+                source = self._bisect(
+                    lower, upper, target, gamma2, observer, moments, observer_geometry
                 )
-                residual = distance / (2 * gamma2) + excess - target
-                lower = torch.where(residual > 0.0, source, lower)
-                upper = torch.where(residual > 0.0, upper, source)
-            source = (lower + upper) / 2
+            else:
+                for _ in range(60):
+                    source = (lower + upper) / 2
+                    distance, excess = self.geometry(
+                        source,
+                        observer,
+                        moments,
+                        observer_geometry=observer_geometry,
+                        derivatives=False,
+                    )
+                    residual = distance / (2 * gamma2) + excess - target
+                    lower = torch.where(residual > 0.0, source, lower)
+                    upper = torch.where(residual > 0.0, upper, source)
+                source = (lower + upper) / 2
         # Newton corrections recover implicit first and second derivatives of the root.
         for _ in range(2):
             distance, excess, _, _, derivative_l, derivative_excess = self.geometry(
@@ -582,6 +731,8 @@ def track_csr(
     num_bins: int = 64,
     num_steps: int = 20,
     split_points: Sequence[Sequence[float]] | None = None,
+    *,
+    csr_model: str = "cheetah",
 ) -> Iterator["ParticleBeam"]:
     """Yield input and element exits with history-dependent CSR and native transport.
 
@@ -613,6 +764,24 @@ def track_csr(
         raise ValueError("CSR num_steps must be a positive integer")
     if isinstance(num_bins, bool) or not isinstance(num_bins, int) or num_bins < 8:
         raise ValueError("CSR num_bins must be an integer of at least eight")
+    if csr_model not in ("cheetah", "pydfcsr_1d"):
+        raise ValueError(f"Unknown CSR model: {csr_model}")
+    if csr_model == "pydfcsr_1d":
+        if incoming.particles.device.type != "cpu":
+            raise ValueError("pyDFCSR 1D supports CPU only")
+        if torch.is_grad_enabled():
+            raise ValueError("pyDFCSR 1D requires tracking under torch.no_grad()")
+        if incoming.species.name != "electron":
+            raise ValueError("pyDFCSR 1D currently supports electrons only")
+        if (
+            incoming.particles.ndim != 2
+            or incoming.energy.ndim != 0
+            or incoming.particle_charges.ndim != 1
+            or incoming.survival_probabilities.ndim != 1
+        ):
+            raise ValueError("pyDFCSR 1D does not support batched beams")
+        if num_bins < 10:
+            raise ValueError("pyDFCSR 1D requires at least ten bins")
     if incoming.particles.device.type == "mps":
         raise ValueError("CSR retarded geometry requires float64 (CPU or CUDA)")
     if incoming.species.name not in ("electron", "positron"):
@@ -734,6 +903,12 @@ def track_csr(
         torch.stack(values[num_pieces : 2 * num_pieces], -1),
         torch.stack(values[2 * num_pieces :], -1),
     )
+    if csr_model == "pydfcsr_1d":
+        from cheetah.utils.pydfcsr import PyDFCSR1D
+
+        kick = PyDFCSR1D(elements, split_points).kick
+    else:
+        kick = csr_kick
     index = 0
     for element, points in zip(elements, split_points, strict=True):
         if (element.length == 0.0).all():
@@ -755,8 +930,12 @@ def track_csr(
                     if isinstance(element, Cavity)
                     else energy0
                 )
-                step = path.chords[..., index] / num_steps
-                incoming = csr_kick(
+                step = (
+                    path.lengths[..., index]
+                    if csr_model == "pydfcsr_1d"
+                    else path.chords[..., index]
+                ) / num_steps
+                incoming = kick(
                     incoming,
                     path,
                     index,
@@ -778,7 +957,7 @@ def track_csr(
                         else _slice(element, left, right).track(incoming)
                     )
                     fraction = (part + 1) / num_steps
-                    incoming = csr_kick(
+                    incoming = kick(
                         incoming,
                         path,
                         index,
